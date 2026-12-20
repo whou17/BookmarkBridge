@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "BookmarkBridge",
+  "version": "0.2.0",
+  "description": "Lightweight event-driven bookmark sync bridge between Google Chrome (multi-profile) and macOS Safari.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "bookmarks",
+    "nativeMessaging",
+    "storage",
+    "identity",
+    "identity.email"
+  ],
+  "background": {
+    "service_worker": "dist/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "BookmarkBridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  }
+}

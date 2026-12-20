@@ -1,0 +1,15 @@
+{
+  "name": "bookmarkbridge-chrome-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal MV3 event-driven Chrome extension for BookmarkBridge",
+  "scripts": {
+    "build": "esbuild src/background.ts src/popup.ts --bundle --format=esm --target=chrome120 --outdir=dist --sourcemap",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}

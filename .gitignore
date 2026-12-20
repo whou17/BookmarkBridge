@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+*.swp
+*~
+
+# SwiftPM / Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+macos/.build/
+macos/.swiftpm/
+
+# Build artifacts & packaging
+dist/
+*.app/
+*.dmg
+
+# Node / Chrome extension
+chrome-extension/node_modules/
+chrome-extension/dist/
+
+# Local runtime data & backups
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sock
+backups/
+Bookmarks.plist

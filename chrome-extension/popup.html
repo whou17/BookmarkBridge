@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BookmarkBridge</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        margin: 0;
+        padding: 14px;
+        width: 260px;
+        font-size: 13px;
+        line-height: 1.45;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        font-size: 14px;
+        margin-bottom: 10px;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #8e8e93;
+        flex-shrink: 0;
+      }
+      .dot.active {
+        background: #34c759;
+      }
+      .dot.standby {
+        background: #ff9f0a;
+      }
+      .dot.error {
+        background: #ff3b30;
+      }
+      .card {
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 8px;
+        padding: 10px;
+        margin-bottom: 10px;
+      }
+      .meta {
+        font-size: 12px;
+        opacity: 0.78;
+        margin-top: 4px;
+      }
+      button {
+        width: 100%;
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(128, 128, 128, 0.3);
+        background: #0a84ff;
+        color: #fff;
+        font-weight: 500;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .secondary {
+        margin-top: 6px;
+        background: transparent;
+        color: inherit;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <img src="icons/icon32.png" width="20" height="20" alt="" style="border-radius: 4px" />
+      <span>BookmarkBridge</span>
+      <span id="statusDot" class="dot" style="margin-left: auto"></span>
+    </div>
+    <div class="card">
+      <div id="statusText">正在检查连接状态...</div>
+      <div id="detailText" class="meta"></div>
+    </div>
+    <button id="bindBtn" hidden>将当前窗口加入同步列表</button>
+    <button id="reconnectBtn" class="secondary" hidden>重新连接主程序</button>
+    <script type="module" src="dist/popup.js"></script>
+  </body>
+</html>
