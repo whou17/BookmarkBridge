@@ -555,8 +555,21 @@ public enum SyncCoordinatorSuite {
         try coord.exportBookmarksHTML(to: htmlURL)
         let html = try String(contentsOf: htmlURL, encoding: .utf8)
         try assertTrue(html.contains("<!DOCTYPE NETSCAPE-Bookmark-file-1>"))
+        try assertTrue(html.contains("\t<HTML>"))
         try assertTrue(html.contains("ChromeOnly"))
         try assertTrue(html.contains("FromIPhone"))
+
+        // 4. Verify NetscapeBookmarkHTMLExporter filters javascript: bookmarklets that crash Safari's importer
+        let filteredHTML = NetscapeBookmarkHTMLExporter.renderHTML(from: BrowserSnapshot(
+            rootBarChildren: [
+                BrowserBookmarkNode(nativeId: "ok", nodeType: .bookmark, title: "Safe", url: "https://example.com/"),
+                BrowserBookmarkNode(nativeId: "js", nodeType: .bookmark, title: "UnsafeBookmarklet", url: "javascript:(function(){alert('hi')})();")
+            ],
+            observedAt: 300
+        ))
+        try assertTrue(filteredHTML.contains("https://example.com/"))
+        try assertTrue(!filteredHTML.contains("javascript:"), "Exporter must strip javascript: URLs that crash Safari importer")
+        try assertTrue(!filteredHTML.contains("UnsafeBookmarklet"))
     }
 }
 

@@ -1,38 +1,36 @@
 import Foundation
 
-/// Exports bookmarks into standard Netscape Bookmark HTML (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`)
-/// compatible with Safari's official `File -> Import From -> Bookmarks HTML File...`,
-/// allowing Safari itself to commit native CloudKit CRDT records to iCloud/iPhone.
+/// Exports bookmarks into Safari-native Netscape Bookmark HTML (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`)
+/// compatible with Safari's `File -> Import From -> Bookmarks HTML File...`.
+/// Automatically filters non-HTTP(S) URLs (such as long `javascript:` bookmarklets that crash
+/// macOS Safari's `WBSNetscapeBookmarkFileReader` importer).
 public enum NetscapeBookmarkHTMLExporter {
     public static func renderHTML(
         from snapshot: BrowserSnapshot,
-        barTitle: String = "个人收藏",
-        menuTitle: String = "书签菜单"
+        barTitle: String = "Favorites"
     ) -> String {
         var lines: [String] = [
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
-            "<!-- Exported by BookmarkBridge for official Safari / iCloud import -->",
-            "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">",
-            "<TITLE>Bookmarks</TITLE>",
-            "<H1>Bookmarks</H1>",
-            "<DL><p>"
+            "\t<HTML>",
+            "\t<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">",
+            "\t<Title>Bookmarks</Title>",
+            "\t<H1>Bookmarks</H1>"
         ]
 
         if !snapshot.rootBarChildren.isEmpty {
-            lines.append("    <DT><H3 FOLDED PERSONAL_TOOLBAR_FOLDER=\"true\">\(escapeHTML(barTitle))</H3>")
-            lines.append("    <DL><p>")
-            appendNodes(snapshot.rootBarChildren, indent: "        ", to: &lines)
-            lines.append("    </DL><p>")
+            lines.append("\t<DT><H3 FOLDED>\(escapeHTML(barTitle))</H3>")
+            lines.append("\t<DL><p>")
+            appendNodes(snapshot.rootBarChildren, indent: "\t\t", to: &lines)
+            lines.append("\t</DL><p>")
         }
 
         if !snapshot.rootMenuChildren.isEmpty {
-            lines.append("    <DT><H3 FOLDED>\(escapeHTML(menuTitle))</H3>")
-            lines.append("    <DL><p>")
-            appendNodes(snapshot.rootMenuChildren, indent: "        ", to: &lines)
-            lines.append("    </DL><p>")
+            lines.append("\t<DL><p>")
+            appendNodes(snapshot.rootMenuChildren, indent: "\t\t", to: &lines)
+            lines.append("\t</DL><p>")
         }
 
-        lines.append("</DL><p>")
+        lines.append("</HTML>")
         return lines.joined(separator: "\n") + "\n"
     }
 
@@ -45,16 +43,32 @@ public enum NetscapeBookmarkHTMLExporter {
         for node in nodes {
             switch node.nodeType {
             case .folder:
-                lines.append("\(indent)<DT><H3 FOLDED>\(escapeHTML(node.title))</H3>")
+                lines.append("\(indent)<DT><H3 FOLDED>\(escapeHTML(sanitizeText(node.title)))</H3>")
                 lines.append("\(indent)<DL><p>")
-                appendNodes(node.children, indent: indent + "    ", to: &lines)
+                appendNodes(node.children, indent: indent + "\t", to: &lines)
                 lines.append("\(indent)</DL><p>")
             case .bookmark:
-                let href = escapeHTML(node.url ?? "")
-                let title = escapeHTML(node.title)
+                guard let rawURL = node.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      isSafariImportSafeURL(rawURL) else {
+                    continue
+                }
+                let href = escapeHTML(rawURL)
+                let title = escapeHTML(sanitizeText(node.title))
                 lines.append("\(indent)<DT><A HREF=\"\(href)\">\(title)</A>")
             }
         }
+    }
+
+    private static func isSafariImportSafeURL(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
+            return false
+        }
+        return !url.unicodeScalars.contains { $0.value < 0x20 }
+    }
+
+    private static func sanitizeText(_ raw: String) -> String {
+        String(raw.unicodeScalars.filter { $0.value >= 0x20 })
     }
 
     private static func escapeHTML(_ raw: String) -> String {

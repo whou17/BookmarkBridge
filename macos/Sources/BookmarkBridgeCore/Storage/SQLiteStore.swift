@@ -260,10 +260,20 @@ public final class SQLiteStore {
     // MARK: - Per-Profile Snapshot & Folder Orders (Multi-Profile Hub-and-Spoke Sync)
 
     /// Migrates legacy single-profile `sync_nodes` / `sync_folder_orders` into `profile_sync_nodes`
-    /// the first time a multi-profile build opens an existing database.
+    /// ONCE only (guarded by `legacy_single_profile_migrated` meta flag + clears legacy tables after copy),
+    /// so emptying bookmarks later never resurrects stale legacy rows.
     public func migrateLegacyStateIfNeeded(toProfileKey profileKey: String) throws {
         lock.lock()
         defer { lock.unlock() }
+
+        // Check permanent migration sentinel first.
+        var flagStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT value FROM sync_meta WHERE key = 'legacy_single_profile_migrated';", -1, &flagStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(flagStmt) }
+            if sqlite3_step(flagStmt) == SQLITE_ROW, columnText(flagStmt, 0) == "1" {
+                return
+            }
+        }
 
         let checkSQL = "SELECT COUNT(*) FROM profile_sync_nodes;"
         var checkStmt: OpaquePointer?
@@ -272,6 +282,8 @@ public final class SQLiteStore {
         }
         defer { sqlite3_finalize(checkStmt) }
         if sqlite3_step(checkStmt) == SQLITE_ROW, sqlite3_column_int64(checkStmt, 0) > 0 {
+            try? executeUnlocked("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('legacy_single_profile_migrated', '1');")
+            try? executeUnlocked("DELETE FROM sync_nodes; DELETE FROM sync_folder_orders;")
             return // Already migrated
         }
 
@@ -282,6 +294,7 @@ public final class SQLiteStore {
         }
         defer { sqlite3_finalize(legacyStmt) }
         guard sqlite3_step(legacyStmt) == SQLITE_ROW, sqlite3_column_int64(legacyStmt, 0) > 0 else {
+            try? executeUnlocked("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('legacy_single_profile_migrated', '1');")
             return // No legacy data to migrate
         }
 
@@ -318,6 +331,8 @@ public final class SQLiteStore {
                 throw SQLiteStoreError.executionFailed(lastErrorMessage())
             }
 
+            try executeUnlocked("DELETE FROM sync_nodes; DELETE FROM sync_folder_orders;")
+            try executeUnlocked("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('legacy_single_profile_migrated', '1');")
             try executeUnlocked("COMMIT;")
         } catch {
             try? executeUnlocked("ROLLBACK;")

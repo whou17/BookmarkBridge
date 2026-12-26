@@ -27,4 +27,5 @@ chrome-extension/dist/
 *.sqlite-shm
 *.sock
 backups/
+restore/
 Bookmarks.plist

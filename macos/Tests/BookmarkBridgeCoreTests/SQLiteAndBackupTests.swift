@@ -49,11 +49,16 @@ public enum SQLiteAndBackupSuite {
         try assertEqual(try store.loadBaseNodes(), nodes)
         try assertEqual(try store.loadFolderOrders(), orders)
 
-        // Verify legacy single-profile state migrates seamlessly to per-profile tables
+        // Verify legacy single-profile state migrates ONCE and NEVER resurrects after clearing bookmarks
         try store.migrateLegacyStateIfNeeded(toProfileKey: "Default")
         try assertEqual(try store.loadBaseNodes(forProfile: "Default"), nodes)
         try assertEqual(try store.loadFolderOrders(forProfile: "Default"), orders)
         try assertEqual(try store.loadBaseNodes(forProfile: "Profile 1"), [])
+
+        // Simulate user deleting all bookmarks -> profile_sync_nodes becomes empty; re-running migration must NOT resurrect old rows!
+        try store.saveSyncState(forProfile: "Default", nodes: [], folderOrders: [:], timestamp: 2000)
+        try store.migrateLegacyStateIfNeeded(toProfileKey: "Default")
+        try assertEqual(try store.loadBaseNodes(forProfile: "Default"), [])
 
         try store.setMeta("bound_profile_dir", value: "Profile 1")
         try assertEqual(try store.getMeta("bound_profile_dir"), "Profile 1")

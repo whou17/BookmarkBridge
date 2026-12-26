@@ -1016,7 +1016,7 @@ public final class SyncCoordinator {
             )
 
             if plan.isNoOp {
-                if baseNodes.isEmpty && !plan.nextBaseNodes.isEmpty {
+                if (baseNodes.isEmpty && !plan.nextBaseNodes.isEmpty) || (!baseNodes.isEmpty && plan.nextBaseNodes.isEmpty) {
                     try sqliteStore.saveSyncState(forProfile: profileKey, nodes: plan.nextBaseNodes, folderOrders: plan.nextFolderOrders, timestamp: now)
                 }
                 lastSyncedAt = now
