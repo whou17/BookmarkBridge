@@ -52,10 +52,13 @@ public enum ConflictPreference: String, Codable, Equatable, Sendable {
 }
 
 public enum SafariWritePolicy: String, Codable, Equatable, Sendable {
-    /// Patch ~/Library/Safari/Bookmarks.plist immediately when changes arrive.
-    case live
-    /// Queue Chrome -> Safari writes while Safari is running and flush on Safari termination.
+    /// Default iCloud-safe mode: reads Safari/iCloud changes in real time and syncs Chrome profiles
+    /// with each other via an internal canonical hub, NEVER directly mutating Bookmarks.plist.
+    case iCloudSafeReadOnly
+    /// Local/non-iCloud mode: queues Chrome -> Safari plist writes while Safari is running and flushes on Safari exit.
     case deferWhileSafariRunning
+    /// Local/non-iCloud mode: patches ~/Library/Safari/Bookmarks.plist immediately when changes arrive.
+    case live
 }
 
 /// Persisted base snapshot record stored in SQLite (`sync_nodes`).

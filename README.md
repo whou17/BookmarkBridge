@@ -10,9 +10,14 @@
   - 支持双端离线新增同一书签自动配对去重，以及双端文件夹互移防环检测。
 - **文件夹与书签顺序完全一致**：
   - 将每个目录的有序子节点列表（同时覆盖文件夹与书签）作为独立属性进行三方合并，拖拽排序双向精准一致，且插入新书签不会误判兄弟节点修改。
-- **Safari iCloud 原位打补丁 & 双写回模式**：
-  - 严格保留 `Bookmarks.plist` 原始二进制格式及顶层/节点内全部 `Sync` 元数据（`ServerID`、`ServerData`、`Key`）、`com.apple.ReadingList` 与 `History`，原子落盘并通过 `plutil -lint` 校验。
-  - 内置 `SafariWritePolicy`：默认采用**安全模式（Safari 退出时自动落盘）**，并提供 `--safari-probe` 真机安全探针验证通过后可一键切换至**实时写入模式**。
+- **Safari iCloud 原生兼容（默认 iCloud 安全模式）**：
+  - 在现代 macOS（`CloudKitMigrationState = 3`）下，Safari 使用私有 CRDT（`WBBookmarkSyncData` / `WBSCRDTGeneration` / `WBSCRDTPosition`）与私有 XPC 向 iCloud 同步；外部进程直接改写 `Bookmarks.plist` 容易导致 iPhone 端收不到修改或旧文件夹复活。
+  - 因此默认采用 **iCloud 安全模式（只读 Safari + 虚拟中枢多 Chrome 互通）**：
+    - 绝不直接改写 `~/Library/Safari/Bookmarks.plist`，100% 保护 Mac ↔ iPhone Safari 的 iCloud 原生同步；
+    - Safari / iPhone 的增删改与排序实时同步到所有已勾选 Chrome 配置文件；
+    - 多个 Chrome 配置文件之间通过本地 SQLite 虚拟中枢实时双向互通（且 Chrome 新增书签不会被 Safari 误删）；
+    - 菜单栏提供一键 **「导出书签给 Safari 导入 (HTML)...」**，通过 Safari 官方导入走原生 CloudKit 事务推送至 iPhone。
+  - 若未开启 Safari iCloud 同步，也可在菜单栏手动切换为 **双向原位写回模式**（保留全部 `Sync` 元数据、`com.apple.ReadingList` 与 `History`，支持退出落盘或实时落盘）。
 - **多重防翻车机制**：
   - **写前自动备份**：每次写入前自动原始备份 `Bookmarks.plist` 与 Chrome 书签树 JSON 至 `~/Library/Application Support/BookmarkBridge/backups/`（滚动保留最新 30 份）。
   - **批量删除硬熔断**：单次计划向任一端删除超过 10 条且超过总数 15% 时自动暂停，弹出明细预览确认框由用户决定放行或取消。

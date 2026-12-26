@@ -3,6 +3,7 @@ import BookmarkBridgeCore
 import Foundation
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -139,6 +140,28 @@ final class AppModel: ObservableObject {
         let url = coordinator?.backupManager.backupsDirectory ?? BackupManager.defaultBackupsDirectory
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
+    }
+
+    func exportHTMLForSafariImport() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSSavePanel()
+        panel.title = "导出书签给 Safari 原生导入"
+        panel.message = "导出后请在 Safari 顶部菜单点击「文件 -> 导入自 -> 书签 HTML 文件...」，即可安全同步至 iCloud 与 iPhone。"
+        panel.nameFieldStringValue = "BookmarkBridge-Safari-Export.html"
+        panel.allowedContentTypes = [.html]
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try coordinator?.exportBookmarksHTML(to: url)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "导出书签 HTML 失败"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {

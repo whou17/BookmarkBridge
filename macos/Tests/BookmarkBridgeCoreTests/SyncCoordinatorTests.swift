@@ -8,7 +8,8 @@ public enum SyncCoordinatorSuite {
             TestCaseEntry(name: "testDeferredSafariWritePolicyQueuesAndFlushes", run: testDeferredSafariWritePolicyQueuesAndFlushes),
             TestCaseEntry(name: "testCircuitBreakerPausesAndCancelsOrApproves", run: testCircuitBreakerPausesAndCancelsOrApproves),
             TestCaseEntry(name: "testDeferredSafariWriteDoesNotDuplicateNewSafariBookmarkOnRepeatedSyncs", run: testDeferredSafariWriteDoesNotDuplicateNewSafariBookmarkOnRepeatedSyncs),
-            TestCaseEntry(name: "testMultiProfileHubAndSpokeThreeWaySync", run: testMultiProfileHubAndSpokeThreeWaySync)
+            TestCaseEntry(name: "testMultiProfileHubAndSpokeThreeWaySync", run: testMultiProfileHubAndSpokeThreeWaySync),
+            TestCaseEntry(name: "testICloudSafeReadOnlyNeverWritesSafariPlistAndSyncsAllEndpoints", run: testICloudSafeReadOnlyNeverWritesSafariPlistAndSyncsAllEndpoints)
         ]
     }
 
@@ -80,6 +81,8 @@ public enum SyncCoordinatorSuite {
             backupManager: backups,
             udsServer: UDSServer(socketPath: "/tmp/bb-unused-\(UUID().uuidString.prefix(6)).sock")
         )
+        coord.setSafariWritePolicy(.deferWhileSafariRunning)
+        _ = coord.currentSnapshot() // flush async policy setter on serial queue
         coord.isSafariRunningProvider = { false } // Safari closed -> live flush
 
         // Initial Chrome tree has GitHub + ChromeOnly folder
@@ -165,7 +168,9 @@ public enum SyncCoordinatorSuite {
             backupManager: backups,
             udsServer: UDSServer(socketPath: "/tmp/bb-unused-\(UUID().uuidString.prefix(6)).sock")
         )
-        // Default policy is .deferWhileSafariRunning; simulate Safari currently open!
+        coord.setSafariWritePolicy(.deferWhileSafariRunning)
+        _ = coord.currentSnapshot()
+        // Simulate Safari currently open!
         coord.isSafariRunningProvider = { true }
 
         let chrome = BrowserSnapshot(
@@ -215,6 +220,8 @@ public enum SyncCoordinatorSuite {
             udsServer: UDSServer(socketPath: "/tmp/bb-unused-\(UUID().uuidString.prefix(6)).sock"),
             circuitBreaker: DeletionCircuitBreaker(config: CircuitBreakerConfig(maxDeleteCount: 1, maxDeleteRatio: 0.20))
         )
+        coord.setSafariWritePolicy(.deferWhileSafariRunning)
+        _ = coord.currentSnapshot()
         coord.isSafariRunningProvider = { false }
 
         // First sync establishes 2 synced nodes (GitHub + Apple)
@@ -259,6 +266,8 @@ public enum SyncCoordinatorSuite {
             backupManager: backups,
             udsServer: UDSServer(socketPath: "/tmp/bb-unused-\(UUID().uuidString.prefix(6)).sock")
         )
+        coord.setSafariWritePolicy(.deferWhileSafariRunning)
+        _ = coord.currentSnapshot()
 
         // Step 0: Initial clean synced state (Safari closed -> commits base)
         coord.isSafariRunningProvider = { false }
@@ -360,6 +369,8 @@ public enum SyncCoordinatorSuite {
             backupManager: backups,
             udsServer: UDSServer(socketPath: "/tmp/bb-unused-\(UUID().uuidString.prefix(6)).sock")
         )
+        coord.setSafariWritePolicy(.deferWhileSafariRunning)
+        _ = coord.currentSnapshot()
         coord.isSafariRunningProvider = { false }
 
         // Profile A (Default) has GitHub + OnlyA
@@ -443,6 +454,109 @@ public enum SyncCoordinatorSuite {
         try assertEqual(safariFinal.rootBarChildren.map(\.title), finalExpected, "Safari must reflect Profile A delete + reorder")
         try assertEqual(profileBBar.map(\.title), finalExpected, "Profile B must reflect Profile A delete + reorder identically")
         try SafariProbeRunner.verifyPlutilLint(plistURL: plistURL)
+    }
+
+    static func testICloudSafeReadOnlyNeverWritesSafariPlistAndSyncsAllEndpoints() throws {
+        let (dir, plistURL, dbURL, backupsURL) = try makeTempEnv()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sqlite = try SQLiteStore(databaseURL: dbURL)
+        let safariStore = SafariPlistStore(plistURL: plistURL)
+        let backups = BackupManager(backupsDirectory: backupsURL, maxBackups: 30)
+        // Default policy MUST be .iCloudSafeReadOnly!
+        let coord = SyncCoordinator(
+            sqliteStore: sqlite,
+            safariStore: safariStore,
+            backupManager: backups,
+            udsServer: UDSServer(socketPath: "/tmp/bb-unused-\(UUID().uuidString.prefix(6)).sock")
+        )
+        try assertEqual(coord.currentSnapshot().safariWritePolicy, .iCloudSafeReadOnly)
+
+        let initialSafariHash = URLNormalizer.sha256Hex(try Data(contentsOf: plistURL))
+
+        var profileABar = [
+            BrowserBookmarkNode(nativeId: "A-GH", nodeType: .bookmark, title: "GitHub", url: "https://github.com"),
+            BrowserBookmarkNode(nativeId: "A-CHROME", nodeType: .bookmark, title: "ChromeOnly", url: "https://chrome-only.test")
+        ]
+        var profileBBar = [
+            BrowserBookmarkNode(nativeId: "B-GH", nodeType: .bookmark, title: "GitHub", url: "https://github.com")
+        ]
+
+        var idCounter = 2000
+        func makeApplier(for bar: UnsafeMutablePointer<[BrowserBookmarkNode]>) -> ([WirePatchOperation]) -> PatchAckPayload {
+            return { ops in
+                var created: [String: String] = [:]
+                for op in ops {
+                    switch op.op {
+                    case "createBookmark":
+                        idCounter += 1
+                        let cid = "C-\(idCounter)"
+                        if let sid = op.syncId { created[sid] = cid }
+                        bar.pointee.append(BrowserBookmarkNode(nativeId: cid, nodeType: .bookmark, title: op.title ?? "", url: op.url))
+                    case "delete":
+                        if let cid = op.chromeId {
+                            bar.pointee.removeAll { $0.nativeId == cid }
+                        }
+                    case "reorder":
+                        if let sids = op.orderedChildSyncIds, let cids = op.orderedChildChromeIds {
+                            var desired: [String] = []
+                            for (i, sid) in sids.enumerated() {
+                                let cid = created[sid] ?? (i < cids.count ? cids[i] : "")
+                                if !cid.isEmpty { desired.append(cid) }
+                            }
+                            let byId = Dictionary(uniqueKeysWithValues: bar.pointee.map { ($0.nativeId, $0) })
+                            bar.pointee = desired.compactMap { byId[$0] }
+                        }
+                    default:
+                        break
+                    }
+                }
+                return PatchAckPayload(ok: true, createdChromeIdBySyncId: created)
+            }
+        }
+
+        // 1. First sync: Safari [GitHub, Apple] + Profile A [GitHub, ChromeOnly] + Profile B [GitHub]
+        withUnsafeMutablePointer(to: &profileABar) { ptrA in
+            withUnsafeMutablePointer(to: &profileBBar) { ptrB in
+                _ = coord.runSyncOnce(profileKey: "Default", chromeSnapshot: BrowserSnapshot(rootBarChildren: ptrA.pointee, observedAt: 100), applyChromePatch: makeApplier(for: ptrA))
+                _ = coord.runSyncOnce(profileKey: "Profile 1", chromeSnapshot: BrowserSnapshot(rootBarChildren: ptrB.pointee, observedAt: 105), applyChromePatch: makeApplier(for: ptrB))
+                _ = coord.runSyncOnce(profileKey: "Default", chromeSnapshot: BrowserSnapshot(rootBarChildren: ptrA.pointee, observedAt: 110), applyChromePatch: makeApplier(for: ptrA))
+            }
+        }
+
+        // CRITICAL: Bookmarks.plist must be BYTE-FOR-BYTE untouched!
+        try assertEqual(URLNormalizer.sha256Hex(try Data(contentsOf: plistURL)), initialSafariHash, "iCloud-safe mode must NEVER mutate Bookmarks.plist!")
+        // Both Chrome profiles must have GitHub, Apple (from Safari), AND ChromeOnly (from Profile A -> Profile B)!
+        try assertEqual(Set(profileABar.map(\.title)), Set(["GitHub", "Apple", "ChromeOnly"]))
+        try assertEqual(profileBBar.map(\.title), profileABar.map(\.title))
+
+        // 2. User edits inside Safari directly (simulated): Safari adds "FromIPhone" and deletes "Apple"!
+        _ = try safariStore.applyInPlacePatches([
+            .createBookmark(syncId: "iphone-1", parentSyncId: LogicalRoot.bar.rawValue, title: "FromIPhone", url: "https://iphone.test", index: nil),
+            .delete(syncId: "apple")
+        ], syncIdToSafariUUID: ["apple": "SF-ONLY"])
+        let afterUserSafariEditHash = URLNormalizer.sha256Hex(try Data(contentsOf: plistURL))
+
+        withUnsafeMutablePointer(to: &profileABar) { ptrA in
+            withUnsafeMutablePointer(to: &profileBBar) { ptrB in
+                _ = coord.runSyncOnce(profileKey: "Default", chromeSnapshot: BrowserSnapshot(rootBarChildren: ptrA.pointee, observedAt: 200), applyChromePatch: makeApplier(for: ptrA))
+                _ = coord.runSyncOnce(profileKey: "Profile 1", chromeSnapshot: BrowserSnapshot(rootBarChildren: ptrB.pointee, observedAt: 205), applyChromePatch: makeApplier(for: ptrB))
+            }
+        }
+
+        // Bookmarks.plist STILL untouched by BookmarkBridge!
+        try assertEqual(URLNormalizer.sha256Hex(try Data(contentsOf: plistURL)), afterUserSafariEditHash)
+        // Both Chrome profiles received "FromIPhone", deleted "Apple", AND preserved "ChromeOnly" (never falsely deleted by Safari)!
+        try assertEqual(Set(profileABar.map(\.title)), Set(["GitHub", "ChromeOnly", "FromIPhone"]))
+        try assertEqual(profileBBar.map(\.title), profileABar.map(\.title))
+
+        // 3. Export Netscape HTML for official Safari import
+        let htmlURL = dir.appendingPathComponent("export.html")
+        try coord.exportBookmarksHTML(to: htmlURL)
+        let html = try String(contentsOf: htmlURL, encoding: .utf8)
+        try assertTrue(html.contains("<!DOCTYPE NETSCAPE-Bookmark-file-1>"))
+        try assertTrue(html.contains("ChromeOnly"))
+        try assertTrue(html.contains("FromIPhone"))
     }
 }
 

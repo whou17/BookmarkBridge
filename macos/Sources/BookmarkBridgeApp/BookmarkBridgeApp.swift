@@ -85,16 +85,22 @@ struct BookmarkBridgeApp: App {
             }
 
             // 5. Sync Policies
-            Menu("Safari 写入模式") {
+            Menu("Safari 同步模式") {
+                Button {
+                    model.setSafariWritePolicy(.iCloudSafeReadOnly)
+                } label: {
+                    Text("\(model.state.safariWritePolicy == .iCloudSafeReadOnly ? "✓ " : "   ")iCloud 安全模式：只读 Safari，Chrome 多账号互通（推荐）")
+                }
+                Divider()
                 Button {
                     model.setSafariWritePolicy(.deferWhileSafariRunning)
                 } label: {
-                    Text("\(model.state.safariWritePolicy == .deferWhileSafariRunning ? "✓ " : "   ")Safari 退出时自动写入（安全推荐）")
+                    Text("\(model.state.safariWritePolicy == .deferWhileSafariRunning ? "✓ " : "   ")双向写回：Safari 退出时落盘（仅未开 iCloud 时建议）")
                 }
                 Button {
                     model.setSafariWritePolicy(.live)
                 } label: {
-                    Text("\(model.state.safariWritePolicy == .live ? "✓ " : "   ")Safari 运行中实时写入")
+                    Text("\(model.state.safariWritePolicy == .live ? "✓ " : "   ")双向写回：Safari 运行中实时落盘（仅未开 iCloud 时建议）")
                 }
             }
 
@@ -122,6 +128,10 @@ struct BookmarkBridgeApp: App {
             Divider()
 
             // 6. Maintenance & Quit
+            Button("导出书签给 Safari 导入 (HTML)...") {
+                model.exportHTMLForSafariImport()
+            }
+
             Button("查看同步日志...") {
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "sync-logs")

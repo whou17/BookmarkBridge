@@ -154,10 +154,15 @@ public final class SyncCoordinator {
         let trippedCircuitBreaker: Bool
     }
 
+    private enum HubKey {
+        static let virtualHub = "__HUB__"
+        static let safariBase = "__SAFARI__"
+    }
+
     private var status: SyncStatus = .idle
     private var lastSyncedAt: TimeInterval?
     private var autoSyncEnabled: Bool = true
-    private var safariWritePolicy: SafariWritePolicy = .deferWhileSafariRunning
+    private var safariWritePolicy: SafariWritePolicy = .iCloudSafeReadOnly
     private var conflictPreference: ConflictPreference = .chrome
     private var boundProfileDirs: [String] = []
     private var instanceBindings: [String: String] = [:]
@@ -280,10 +285,34 @@ public final class SyncCoordinator {
             self.safariWritePolicy = policy
             try? self.sqliteStore.setMeta(MetaKey.safariWritePolicy, value: policy.rawValue)
             self.log(.info, action: "config", source: .engine, summary: "Safari 写入模式切换为: \(policy.rawValue)")
-            if policy == .live, !self.deferredSafariQueues.isEmpty {
+            if policy == .iCloudSafeReadOnly {
+                self.deferredSafariQueues.removeAll()
+                self.status = .idle
+            } else if policy == .live, !self.deferredSafariQueues.isEmpty {
                 self.flushDeferredSafariWritesUnlocked(force: true)
             }
             self.publishStateUnlocked()
+        }
+    }
+
+    /// Exports the current unified bookmark tree (Hub / Chrome / Safari) as Netscape HTML
+    /// for safe native import via Safari -> File -> Import From -> Bookmarks HTML File...
+    public func exportBookmarksHTML(to url: URL) throws {
+        try syncQueue.sync {
+            let snapshot: BrowserSnapshot
+            let hubNodes = try sqliteStore.loadBaseNodes(forProfile: HubKey.virtualHub)
+            let hubOrders = try sqliteStore.loadFolderOrders(forProfile: HubKey.virtualHub)
+            if !hubNodes.isEmpty {
+                snapshot = InMemoryBookmarkTree.snapshot(from: hubNodes, folderOrders: hubOrders)
+            } else if let firstActive = udsServer.activeClients().first,
+                      let chromeSnap = try? udsServer.requestSnapshot(from: firstActive.clientId, timeout: 8.0) {
+                snapshot = chromeSnap
+            } else {
+                let (safariSnap, _) = try safariStore.readSnapshot()
+                snapshot = safariSnap
+            }
+            try NetscapeBookmarkHTMLExporter.export(snapshot: snapshot, to: url)
+            log(.info, action: "export", source: .engine, summary: "已导出 Safari 原生导入 HTML 文件: \(url.lastPathComponent)")
         }
     }
 
@@ -359,15 +388,31 @@ public final class SyncCoordinator {
             guard let self, let pending = self.pendingApproval else { return }
             self.pendingApproval = nil
             self.log(.warning, action: "circuit_break", source: .engine, summary: "用户已确认放行批量删除计划 (\(pending.profileKey))")
-            let outcome = self.executeMergePlanUnlocked(
-                profileKey: pending.profileKey,
-                plan: pending.plan,
-                chromeSnapshot: pending.chromeSnapshot,
-                baseNodes: pending.baseNodes,
-                baseOrders: pending.baseOrders,
-                triggerSource: pending.approval.triggerSource,
-                applyChromePatch: pending.applyChromePatch
-            )
+            let outcome: SingleSyncOutcome
+            if self.safariWritePolicy == .iCloudSafeReadOnly {
+                let hubNodes = (try? self.sqliteStore.loadBaseNodes(forProfile: HubKey.virtualHub)) ?? []
+                let hubOrders = (try? self.sqliteStore.loadFolderOrders(forProfile: HubKey.virtualHub)) ?? [:]
+                let hubSnapshot = InMemoryBookmarkTree.snapshot(from: hubNodes, folderOrders: hubOrders)
+                outcome = self.executeVirtualHubMergePlanUnlocked(
+                    profileKey: pending.profileKey,
+                    plan: pending.plan,
+                    chromeSnapshot: pending.chromeSnapshot,
+                    hubSnapshot: hubSnapshot,
+                    baseNodes: pending.baseNodes,
+                    triggerSource: pending.approval.triggerSource,
+                    applyChromePatch: pending.applyChromePatch
+                )
+            } else {
+                outcome = self.executeMergePlanUnlocked(
+                    profileKey: pending.profileKey,
+                    plan: pending.plan,
+                    chromeSnapshot: pending.chromeSnapshot,
+                    baseNodes: pending.baseNodes,
+                    baseOrders: pending.baseOrders,
+                    triggerSource: pending.approval.triggerSource,
+                    applyChromePatch: pending.applyChromePatch
+                )
+            }
             if outcome.safariDiskMutated && self.udsServer.activeClients().count > 1 {
                 self.performLiveSyncAllUnlocked(triggerSource: .safari, priorityClientId: nil)
             } else {
@@ -393,15 +438,28 @@ public final class SyncCoordinator {
         profileKey: String = "Default",
         chromeSnapshot: BrowserSnapshot,
         triggerSource: SyncSource = .engine,
+        ingestSafariFirst: Bool = true,
         applyChromePatch: @escaping ([WirePatchOperation]) throws -> PatchAckPayload
     ) -> CoordinatorStateSnapshot {
         syncQueue.sync {
-            _ = performSyncForProfileUnlocked(
-                profileKey: profileKey,
-                chromeSnapshot: chromeSnapshot,
-                triggerSource: triggerSource,
-                applyChromePatch: applyChromePatch
-            )
+            if safariWritePolicy == .iCloudSafeReadOnly {
+                if ingestSafariFirst {
+                    _ = ingestSafariIntoVirtualHubUnlocked(triggerSource: triggerSource)
+                }
+                _ = performSyncProfileAgainstVirtualHubUnlocked(
+                    profileKey: profileKey,
+                    chromeSnapshot: chromeSnapshot,
+                    triggerSource: triggerSource,
+                    applyChromePatch: applyChromePatch
+                )
+            } else {
+                _ = performSyncForProfileUnlocked(
+                    profileKey: profileKey,
+                    chromeSnapshot: chromeSnapshot,
+                    triggerSource: triggerSource,
+                    applyChromePatch: applyChromePatch
+                )
+            }
             return buildStateSnapshotUnlocked()
         }
     }
@@ -669,6 +727,11 @@ public final class SyncCoordinator {
             return
         }
 
+        if safariWritePolicy == .iCloudSafeReadOnly {
+            performLiveSyncICloudSafeUnlocked(triggerSource: triggerSource, priorityClientId: priorityClientId, activeClients: active)
+            return
+        }
+
         // If Safari is no longer running and any deferred writes exist, flush them first.
         if !deferredSafariQueues.isEmpty && !isSafariRunningProvider() {
             flushDeferredSafariWritesUnlocked(force: true)
@@ -744,6 +807,341 @@ public final class SyncCoordinator {
         }
 
         publishStateUnlocked()
+    }
+
+    // MARK: - iCloud-Safe Read-Only Safari + Virtual Hub Multi-Chrome Pipeline
+
+    private func performLiveSyncICloudSafeUnlocked(
+        triggerSource: SyncSource,
+        priorityClientId: String?,
+        activeClients: [ConnectedClientInfo]
+    ) {
+        // 1. Ingest any Safari / iPhone iCloud changes into Virtual Hub (strictly read-only on Bookmarks.plist).
+        guard ingestSafariIntoVirtualHubUnlocked(triggerSource: triggerSource) else {
+            publishStateUnlocked()
+            return
+        }
+
+        var orderedClients = activeClients
+        if let priorityClientId,
+           let idx = orderedClients.firstIndex(where: { $0.clientId == priorityClientId }) {
+            let origin = orderedClients.remove(at: idx)
+            orderedClients.insert(origin, at: 0)
+        }
+
+        var anyHubMutated = false
+
+        // 2. Sync each online Chrome profile bidirectionally with the Virtual Hub.
+        for client in orderedClients {
+            let pKey = profileKey(for: client)
+            let snap: BrowserSnapshot
+            do {
+                snap = try udsServer.requestSnapshot(from: client.clientId, timeout: 10.0)
+            } catch {
+                status = .error("读取 Chrome (\(displayName(for: pKey))) 失败: \(error.localizedDescription)")
+                log(.error, action: "sync", source: .chrome, summary: "[\(pKey)] \(error.localizedDescription)")
+                publishStateUnlocked()
+                continue
+            }
+
+            let outcome = performSyncProfileAgainstVirtualHubUnlocked(
+                profileKey: pKey,
+                chromeSnapshot: snap,
+                triggerSource: triggerSource,
+                applyChromePatch: { [weak self] ops in
+                    guard let self else { throw UDSServerError.noActiveClient }
+                    return try self.udsServer.applyPatch(ops, to: client.clientId, timeout: 15.0)
+                }
+            )
+            if outcome.trippedCircuitBreaker {
+                publishStateUnlocked()
+                return
+            }
+            if outcome.safariDiskMutated { // reused flag: virtual hub mutated by Chrome
+                anyHubMutated = true
+            }
+        }
+
+        // 3. Propagate any Chrome-originated changes from Virtual Hub to all sibling Chrome profiles immediately!
+        if anyHubMutated && orderedClients.count > 1 {
+            for client in orderedClients {
+                let pKey = profileKey(for: client)
+                guard let freshSnap = try? udsServer.requestSnapshot(from: client.clientId, timeout: 10.0) else {
+                    continue
+                }
+                let outcome = performSyncProfileAgainstVirtualHubUnlocked(
+                    profileKey: pKey,
+                    chromeSnapshot: freshSnap,
+                    triggerSource: .engine,
+                    applyChromePatch: { [weak self] ops in
+                        guard let self else { throw UDSServerError.noActiveClient }
+                        return try self.udsServer.applyPatch(ops, to: client.clientId, timeout: 15.0)
+                    }
+                )
+                if outcome.trippedCircuitBreaker {
+                    publishStateUnlocked()
+                    return
+                }
+            }
+        }
+
+        publishStateUnlocked()
+    }
+
+    /// Reads `~/Library/Safari/Bookmarks.plist` (NEVER writes to it) and merges Safari/iCloud deltas into `__HUB__`.
+    /// Chrome-only bookmarks inside `__HUB__` are preserved untouched and never treated as Safari deletions.
+    @discardableResult
+    private func ingestSafariIntoVirtualHubUnlocked(triggerSource: SyncSource) -> Bool {
+        do {
+            let (safariSnapshot, _) = try safariStore.readSnapshot()
+            let now = Date().timeIntervalSince1970
+            let hubNodes = try sqliteStore.loadBaseNodes(forProfile: HubKey.virtualHub)
+            let hubOrders = try sqliteStore.loadFolderOrders(forProfile: HubKey.virtualHub)
+
+            // First initialization of Virtual Hub: seed directly from Safari so existing Safari UUIDs stay 1:1.
+            if hubNodes.isEmpty {
+                let (seededNodes, seededOrders) = InMemoryBookmarkTree.canonicalState(from: safariSnapshot, timestamp: now)
+                let safariBaseNodes = seededNodes.map { node -> CanonicalNode in
+                    var copy = node
+                    copy.chromeId = node.syncId // In __SAFARI__ base, `chromeId` holds the Hub node ID.
+                    copy.safariUUID = node.syncId
+                    return copy
+                }
+                try sqliteStore.saveSyncState(forProfile: HubKey.virtualHub, nodes: seededNodes, folderOrders: seededOrders, timestamp: now)
+                try sqliteStore.saveSyncState(forProfile: HubKey.safariBase, nodes: safariBaseNodes, folderOrders: seededOrders, timestamp: now)
+                return true
+            }
+
+            let hubSnapshot = InMemoryBookmarkTree.snapshot(from: hubNodes, folderOrders: hubOrders, observedAt: now)
+            let safariBaseNodes = try sqliteStore.loadBaseNodes(forProfile: HubKey.safariBase)
+            let safariBaseOrders = try sqliteStore.loadFolderOrders(forProfile: HubKey.safariBase)
+
+            // In this merge, `chrome` slot = Virtual Hub, `safari` slot = Read-Only Safari Bookmarks.plist.
+            // Safari is authoritative on ties because Safari/iCloud is the primary master in iCloud-safe mode.
+            let plan = mergeEngine.computePlan(
+                baseNodes: safariBaseNodes,
+                baseFolderOrders: safariBaseOrders,
+                chrome: hubSnapshot,
+                safari: safariSnapshot,
+                conflictPreference: .safari,
+                now: now
+            )
+
+            // Only apply `plan.chromeOperations` (changes flowing Safari -> Virtual Hub).
+            // Intentionally ignore `plan.safariOperations` (Hub/Chrome-only items) so Bookmarks.plist is NEVER modified!
+            var syncIdToHubId: [String: String] = [:]
+            for n in safariBaseNodes {
+                if let h = n.chromeId { syncIdToHubId[n.syncId] = h }
+            }
+            for n in plan.nextBaseNodes {
+                if let h = n.chromeId { syncIdToHubId[n.syncId] = h }
+            }
+            for (sid, hid) in plan.ephemeralChromeIdBySyncId {
+                syncIdToHubId[sid] = hid
+            }
+
+            let updatedHubSnapshot: BrowserSnapshot
+            if !plan.chromeOperations.isEmpty {
+                let hubPatch = InMemoryBookmarkTree.apply(
+                    plan.chromeOperations,
+                    to: hubSnapshot,
+                    syncIdToNodeId: syncIdToHubId,
+                    now: now
+                )
+                updatedHubSnapshot = hubPatch.snapshot
+                for (sid, hid) in hubPatch.createdIdBySyncId {
+                    syncIdToHubId[sid] = hid
+                }
+                let (nextHubNodes, nextHubOrders) = InMemoryBookmarkTree.canonicalState(from: updatedHubSnapshot, timestamp: now)
+                try sqliteStore.saveSyncState(forProfile: HubKey.virtualHub, nodes: nextHubNodes, folderOrders: nextHubOrders, timestamp: now)
+                log(.info, action: "safari_ingest", source: .safari, summary: "已从 Safari/iCloud 读取变更并更新中枢 (+\(plan.summary.chromeCreates) ~\(plan.summary.chromeUpdates) ⇄\(plan.summary.chromeReorders) -\(plan.summary.chromeDeletes))")
+            } else {
+                updatedHubSnapshot = hubSnapshot
+            }
+
+            // Persist ONLY Safari-backed nodes (`safariUUID != nil`) in `__SAFARI__` base so Chrome-only items
+            // in `__HUB__` are never mistaken for Safari deletions on subsequent syncs!
+            let safariBackedNodes = plan.nextBaseNodes.compactMap { node -> CanonicalNode? in
+                guard let sUUID = node.safariUUID else { return nil }
+                guard let hubId = node.chromeId ?? syncIdToHubId[node.syncId] else { return nil }
+                var copy = node
+                copy.chromeId = hubId
+                copy.safariUUID = sUUID
+                return copy
+            }
+            let safariBackedIds = Set(safariBackedNodes.map(\.syncId))
+            var safariBackedOrders: [String: [String]] = [:]
+            for (pid, order) in plan.nextFolderOrders {
+                safariBackedOrders[pid] = order.filter { safariBackedIds.contains($0) }
+            }
+            try sqliteStore.saveSyncState(forProfile: HubKey.safariBase, nodes: safariBackedNodes, folderOrders: safariBackedOrders, timestamp: now)
+            return true
+        } catch {
+            status = .error("读取 Safari 书签失败: \(error.localizedDescription)")
+            log(.error, action: "safari_ingest", source: triggerSource, summary: error.localizedDescription)
+            return false
+        }
+    }
+
+    private func performSyncProfileAgainstVirtualHubUnlocked(
+        profileKey: String,
+        chromeSnapshot: BrowserSnapshot,
+        triggerSource: SyncSource,
+        applyChromePatch: @escaping ([WirePatchOperation]) throws -> PatchAckPayload
+    ) -> SingleSyncOutcome {
+        guard pendingApproval == nil else {
+            status = .pendingDeletionApproval
+            return SingleSyncOutcome(safariDiskMutated: false, deferred: false, trippedCircuitBreaker: true)
+        }
+
+        status = .syncing
+        publishStateUnlocked()
+
+        do {
+            let now = Date().timeIntervalSince1970
+            let hubNodes = try sqliteStore.loadBaseNodes(forProfile: HubKey.virtualHub)
+            let hubOrders = try sqliteStore.loadFolderOrders(forProfile: HubKey.virtualHub)
+            let hubSnapshot = InMemoryBookmarkTree.snapshot(from: hubNodes, folderOrders: hubOrders, observedAt: now)
+
+            let baseNodes = try sqliteStore.loadBaseNodes(forProfile: profileKey)
+            let baseOrders = try sqliteStore.loadFolderOrders(forProfile: profileKey)
+
+            let plan = mergeEngine.computePlan(
+                baseNodes: baseNodes,
+                baseFolderOrders: baseOrders,
+                chrome: chromeSnapshot,
+                safari: hubSnapshot,
+                conflictPreference: conflictPreference,
+                now: now
+            )
+
+            if plan.isNoOp {
+                if baseNodes.isEmpty && !plan.nextBaseNodes.isEmpty {
+                    try sqliteStore.saveSyncState(forProfile: profileKey, nodes: plan.nextBaseNodes, folderOrders: plan.nextFolderOrders, timestamp: now)
+                }
+                lastSyncedAt = now
+                try? sqliteStore.setMeta(MetaKey.lastSyncedAt, value: String(now))
+                status = .idle
+                return SingleSyncOutcome(safariDiskMutated: false, deferred: false, trippedCircuitBreaker: false)
+            }
+
+            let assessment = circuitBreaker.evaluate(
+                chromeDeletePreviews: plan.chromeDeletionPreviews,
+                existingChromeCount: chromeSnapshot.totalNodeCount,
+                safariDeletePreviews: plan.safariDeletionPreviews,
+                existingSafariCount: hubSnapshot.totalNodeCount
+            )
+            if case .tripped(let trips) = assessment {
+                let approval = PendingDeletionApproval(trips: trips, triggerSource: triggerSource, profileKey: profileKey)
+                pendingApproval = PendingApprovalState(
+                    approval: approval,
+                    profileKey: profileKey,
+                    plan: plan,
+                    chromeSnapshot: chromeSnapshot,
+                    baseNodes: baseNodes,
+                    baseOrders: baseOrders,
+                    applyChromePatch: applyChromePatch
+                )
+                status = .pendingDeletionApproval
+                log(.warning, action: "circuit_break", source: triggerSource, summary: "[\(displayName(for: profileKey))] 触发批量删除熔断保护，等待用户确认")
+                return SingleSyncOutcome(safariDiskMutated: false, deferred: false, trippedCircuitBreaker: true)
+            }
+
+            return executeVirtualHubMergePlanUnlocked(
+                profileKey: profileKey,
+                plan: plan,
+                chromeSnapshot: chromeSnapshot,
+                hubSnapshot: hubSnapshot,
+                baseNodes: baseNodes,
+                triggerSource: triggerSource,
+                applyChromePatch: applyChromePatch
+            )
+        } catch {
+            status = .error(error.localizedDescription)
+            log(.error, action: "sync", source: triggerSource, summary: "[\(displayName(for: profileKey))] 同步失败: \(error.localizedDescription)")
+            return SingleSyncOutcome(safariDiskMutated: false, deferred: false, trippedCircuitBreaker: false)
+        }
+    }
+
+    @discardableResult
+    private func executeVirtualHubMergePlanUnlocked(
+        profileKey: String,
+        plan: MergePlan,
+        chromeSnapshot: BrowserSnapshot,
+        hubSnapshot: BrowserSnapshot,
+        baseNodes: [CanonicalNode],
+        triggerSource: SyncSource,
+        applyChromePatch: ([WirePatchOperation]) throws -> PatchAckPayload
+    ) -> SingleSyncOutcome {
+        do {
+            _ = try backupManager.createBackup(
+                safariPlistURL: safariStore.plistURL,
+                chromeSnapshot: chromeSnapshot,
+                reason: "sync-icloud-safe-\(triggerSource.rawValue)-\(profileKey)",
+                chromeOpCount: plan.chromeOperations.count,
+                safariOpCount: 0
+            )
+
+            var syncIdToChromeId: [String: String] = [:]
+            var syncIdToHubId: [String: String] = [:]
+            for n in baseNodes {
+                if let c = n.chromeId { syncIdToChromeId[n.syncId] = c }
+                if let h = n.safariUUID { syncIdToHubId[n.syncId] = h }
+            }
+            for n in plan.nextBaseNodes {
+                if let c = n.chromeId { syncIdToChromeId[n.syncId] = c }
+                if let h = n.safariUUID { syncIdToHubId[n.syncId] = h }
+            }
+            for (sid, cid) in plan.ephemeralChromeIdBySyncId {
+                syncIdToChromeId[sid] = cid
+            }
+
+            // 1. Apply changes to Chrome profile.
+            if !plan.chromeOperations.isEmpty {
+                let wireOps = plan.chromeOperations.map { WirePatchOperation.from($0, syncIdToChromeId: syncIdToChromeId) }
+                let ack = try applyChromePatch(wireOps)
+                guard ack.ok else {
+                    throw NSError(domain: "BookmarkBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: ack.error ?? "Chrome apply_patch failed"])
+                }
+                for (sid, cid) in ack.createdChromeIdBySyncId {
+                    syncIdToChromeId[sid] = cid
+                }
+                lastChromePatchCompletedAtByProfile[profileKey] = Date().timeIntervalSince1970
+            }
+
+            // 2. Apply Chrome-originated changes to the in-memory Virtual Hub (NEVER writes Bookmarks.plist!).
+            var hubMutated = false
+            let now = Date().timeIntervalSince1970
+            if !plan.safariOperations.isEmpty {
+                let hubResult = InMemoryBookmarkTree.apply(
+                    plan.safariOperations,
+                    to: hubSnapshot,
+                    syncIdToNodeId: syncIdToHubId,
+                    now: now
+                )
+                for (sid, hid) in hubResult.createdIdBySyncId {
+                    syncIdToHubId[sid] = hid
+                }
+                let (nextHubNodes, nextHubOrders) = InMemoryBookmarkTree.canonicalState(from: hubResult.snapshot, timestamp: now)
+                try sqliteStore.saveSyncState(forProfile: HubKey.virtualHub, nodes: nextHubNodes, folderOrders: nextHubOrders, timestamp: now)
+                hubMutated = true
+            }
+
+            let finalizedNodes = fillNativeIds(plan.nextBaseNodes, chromeMap: syncIdToChromeId, safariMap: syncIdToHubId)
+            try sqliteStore.saveSyncState(forProfile: profileKey, nodes: finalizedNodes, folderOrders: plan.nextFolderOrders, timestamp: now)
+            lastSyncedAt = now
+            try? sqliteStore.setMeta(MetaKey.lastSyncedAt, value: String(now))
+            status = .idle
+
+            let s = plan.summary
+            let detail = "[\(displayName(for: profileKey))] Chrome(+\(s.chromeCreates) ~\(s.chromeUpdates) ⇄\(s.chromeReorders) -\(s.chromeDeletes)), 中枢(+\(s.safariCreates) ~\(s.safariUpdates) ⇄\(s.safariReorders) -\(s.safariDeletes))"
+            log(.info, action: s.isFirstSync ? "first_merge" : "merge", source: triggerSource, summary: "iCloud 安全同步完成: \(detail)")
+            return SingleSyncOutcome(safariDiskMutated: hubMutated, deferred: false, trippedCircuitBreaker: false)
+        } catch {
+            status = .error(error.localizedDescription)
+            log(.error, action: "apply", source: triggerSource, summary: "[\(displayName(for: profileKey))] 写入失败: \(error.localizedDescription)")
+            return SingleSyncOutcome(safariDiskMutated: false, deferred: false, trippedCircuitBreaker: false)
+        }
     }
 
     private func performSyncForProfileUnlocked(
